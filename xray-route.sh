@@ -8,7 +8,7 @@ xray-route.sh disable    # stop redirecting new connections, retain port guard
 xray-route.sh remove     # delete the table, port guard and saved configuration
 xray-route.sh status
 Requires Linux, nft, flock and root. Use a dedicated PROXY listener port.
-Rules are runtime-only. On boot restore rules before starting the listener.
+enable and disable persist across reboots on systemd hosts.
 HELP
 }
 fail() { echo "$*" >&2; exit 1; }
@@ -22,6 +22,9 @@ command -v nft >/dev/null || fail 'Install nftables.'
 umask 077
 dir=/etc/xray-route
 table=xray_bridge_route
+service=xray-route.service
+unit=/etc/systemd/system/$service
+rules=$dir/boot.nft
 mkdir -p "$dir"
 exec 9>"$dir/lock"
 flock -x 9
@@ -36,17 +39,23 @@ if [ "$action" = status ]; then
 fi
 if [ "$action" = remove ]; then
     [ "$#" = 0 ] || fail 'remove takes no arguments.'
+    if [ -f "$unit" ]; then
+        systemctl disable "$service"
+        rm -f "$unit"
+        systemctl daemon-reload
+    fi
     if "$exists"; then nft delete table inet "$table"; fi
-    rm -f "$dir/config"
+    rm -f "$dir/config" "$rules"
     echo 'Route, port guard and saved configuration removed.'
     exit 0
 fi
 if [ "$action" = disable ]; then
     [ "$#" = 0 ] || fail 'disable takes no arguments.'
-    if ! "$exists"; then echo 'No runtime rules.'; exit 0; fi
-    nft flush chain inet "$table" redirect_bridge
-    echo 'Redirect disabled. Port guard active.'
-    exit 0
+    if [ ! -f "$dir/config" ]; then
+        if "$exists"; then nft flush chain inet "$table" redirect_bridge; fi
+        echo 'No saved route.'
+        exit 0
+    fi
 fi
 if [ "$#" = 0 ]; then
     [ -f "$dir/config" ] || fail 'First use: enable BRIDGE_IP [PUBLIC_PORT [PROXY_PORT]]'
@@ -72,15 +81,21 @@ if [ -f "$dir/config" ]; then
     [ "$old_backend" = "$backend" ] || echo "Changing protected port: stop the old listener on $old_backend first." >&2
 fi
 tmp=$(mktemp "$dir/config.XXXXXX")
-trap 'rm -f "$tmp"' EXIT
+batch=$(mktemp "$dir/rules.XXXXXX")
+trap 'rm -f "$tmp" "$batch"' EXIT
 printf '%s %s %s\n' "$bridge" "$public" "$backend" > "$tmp"
 {
-    if "$exists"; then echo "delete table inet $table"; fi
+    echo "add table inet $table"
+    echo "delete table inet $table"
     cat <<RULES
 table inet $table {
     chain redirect_bridge {
         type nat hook prerouting priority dstnat; policy accept;
-        fib daddr type local $family saddr $bridge tcp dport $public counter redirect to :$backend
+RULES
+    if [ "$action" = enable ]; then
+        echo "        fib daddr type local $family saddr $bridge tcp dport $public counter redirect to :$backend"
+    fi
+    cat <<RULES
     }
     chain guard {
         type filter hook input priority -10; policy accept;
@@ -89,6 +104,34 @@ table inet $table {
     }
 }
 RULES
-} | nft -f -
+} > "$batch"
+nft -c -f "$batch"
+if [ ! -d /run/systemd/system ]; then fail 'Boot persistence requires systemd.'; fi
+unit_tmp=$(mktemp /etc/systemd/system/.xray-route.XXXXXX)
+trap 'rm -f "$tmp" "$batch" "$unit_tmp"' EXIT
+cat > "$unit_tmp" <<UNIT
+[Unit]
+Description=Restore Xray bridge routing
+After=nftables.service firewalld.service ufw.service
+Before=xray.service
+
+[Service]
+Type=oneshot
+ExecStart=$(command -v nft) -f $rules
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+chmod 644 "$unit_tmp"
+mv "$unit_tmp" "$unit"
+systemctl daemon-reload
+# Enable without starting: the current command applies the same batch below.
+systemctl enable "$service"
+nft -f "$batch"
+mv "$batch" "$rules"
 mv "$tmp" "$dir/config"
-echo "Enabled: $bridge TCP/$public -> local TCP/$backend"
+if [ "$action" = enable ]; then
+    echo "Enabled: $bridge TCP/$public -> local TCP/$backend"
+else
+    echo 'Redirect disabled. Port guard active.'
+fi
